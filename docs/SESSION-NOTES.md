@@ -13,8 +13,8 @@
 |---|---|---|
 | 1 (12 Dec 2026) | Repo; Argo Rollouts installed through Argo CD | ✅ |
 | 2 (15 Dec 2026) | Demo app with metrics; first canary; Prometheus analysis; **automatic rollback demo** | ✅ |
-| 3 | SLOs with Sloth, burn-rate alerts, Grafana dashboard | ⏭️ next |
-| 4 | k6 load testing, CI pipeline (build → scan → GHCR), DORA metrics | |
+| 3 (15 Dec 2026) | SLOs with Sloth, burn-rate alerts, Grafana dashboard; error-budget demo | ✅ |
+| 4 | k6 load testing, CI pipeline (build → scan → GHCR), DORA metrics | ⏭️ next |
 | 5 | README with architecture diagram, demo video, resume bullet | |
 
 ## Architecture (after Session 2)
@@ -43,11 +43,16 @@ safedeploy/
 │   ├── app.py              Flask app: /, /healthz, /metrics; ERROR_RATE and EXTRA_LATENCY_MS switches
 │   ├── Dockerfile          python:3.13-slim, non-root user 10001, gunicorn 1 worker × 4 threads
 │   └── requirements.txt
+├── slo/                    ← SLO "source code" (NOT applied to the cluster directly)
+│   ├── safedeploy-slo.yaml Sloth spec: 99.5% availability over 30 days
+│   └── generate.sh         runs Sloth v0.16.0 in Docker → deploy/slo-rules.yaml
 ├── deploy/                 ← Argo CD syncs this folder
 │   ├── rollout.yaml        Rollout with canary steps and analysis
 │   ├── service.yaml        Service + ServiceMonitor (podTargetLabels: rollouts-pod-template-hash)
 │   ├── analysis-template.yaml   Prometheus error-rate check
-│   └── loadgen.yaml        fake traffic
+│   ├── loadgen.yaml        fake traffic
+│   ├── slo-rules.yaml      GENERATED PrometheusRule (SLI recordings, metadata, burn-rate alerts)
+│   └── grafana-dashboard.yaml   ConfigMap → Grafana dashboard "SafeDeploy - SLO & Canary"
 ├── argocd/
 │   ├── argo-rollouts-app.yaml   installs the Argo Rollouts Helm chart 2.44.0
 │   └── safedeploy-app.yaml      deploys deploy/
@@ -122,6 +127,66 @@ Key design decisions:
 - **Total time from release to rollback was about 2 minutes** (60s delay + 2 × 30s). Only about 20% of requests ever saw v3.
 - **Finishing the incident the GitOps way:** `git revert --no-edit HEAD && git push`, so Git matches the healthy state again and the history shows release → revert as an audit trail.
 
+## Session 3: SLOs and error budgets
+
+### 3.1 The vocabulary
+| Term | Meaning | SafeDeploy value |
+|---|---|---|
+| **SLI** (indicator) | What we measure | Share of requests that are **not** 5xx |
+| **SLO** (objective) | The promise | **99.5%** over a rolling **30 days** |
+| **Error budget** | Allowed failure = 1 − SLO | 0.5%. At about 5 requests/s that's about 13M requests a month, so **about 64,800 failures allowed** |
+| **Burn rate** | Speed of spending the budget | 1x = lasts exactly 30 days; **14.4x** = 2% of the monthly budget gone in 1 hour |
+| **Multi-window, multi-burn-rate alert** | Alert only when a long **and** a short window both burn fast | Catches real outages quickly, ignores short blips (Google SRE Workbook, chapter 5) |
+
+### 3.2 SLO as code with Sloth (commit `bcda134`)
+`slo/safedeploy-slo.yaml` (Sloth `PrometheusServiceLevel`) has:
+- `objective: 99.5`
+- `errorQuery`: `(sum(rate(http_requests_total{namespace="safedeploy",code=~"5.."}[{{.window}}])) or vector(0))`
+- `totalQuery`: `sum(rate(http_requests_total{namespace="safedeploy"}[{{.window}}]))`
+- `pageAlert` (severity critical) and `ticketAlert` (severity warning), named `SafeDeployErrorBudgetBurn`
+- `metadata.labels.release: monitoring`, without which Prometheus would ignore the generated rules
+
+`bash slo/generate.sh` runs **Sloth v0.16.0** (pinned) in Docker and writes `deploy/slo-rules.yaml`, an 800+ line **PrometheusRule** with 3 groups:
+1. **sli-recordings:** `slo:sli_error:ratio_rate{5m,30m,1h,2h,6h,1d,3d,30d}`
+2. **meta-recordings:** `slo:objective:ratio`, `slo:error_budget:ratio`, `slo:current_burn_rate:ratio`, `slo:period_error_budget_remaining:ratio`, …
+3. **alerts:**
+   - page: 14.4x over (5m AND 1h), or 6x over (30m AND 6h)
+   - ticket: 3x over (2h AND 1d), or 1x over (6h AND 3d)
+
+**Why `slo/` and not `deploy/`:** the Sloth spec is the "source code" and the PrometheusRule is the "compiled output". The cluster has no Sloth CRD, so only the output gets deployed.
+
+Verified in Prometheus:
+- `slo:objective:ratio = 0.995`
+- `ratio_rate5m = 0`
+- `period_error_budget_remaining = 1`
+- `current_burn_rate = 0`
+- all 3 sloth rule groups `health: ok`
+
+Lesson learned: dependent recording rules fill in **one evaluation cycle (30s) at a time**, so "no data yet" in the first minute is normal.
+
+### 3.3 Dashboard as code
+`deploy/grafana-dashboard.yaml` is a ConfigMap labelled `grafana_dashboard: "1"` in namespace `monitoring`. Grafana's sidecar auto-loads it, so there's no clicking in the UI and it's GitOps-managed. Panels:
+- **Top row:** SLO target, Availability (30d), Error budget remaining (gauge), Burn rate (now)
+- **Requests per second by version** (canary versus stable split)
+- **Error ratio by version**, with a red line at 5%, the canary abort threshold
+- **Burn rate 5m versus 1h**, with a red line at 14.4x, the page threshold
+- **p95 latency by version**
+
+It uses a `${datasource}` variable instead of a hard-coded datasource ID, so it's portable.
+
+### 3.4 Error-budget demo: broken v5 (commit `bc18550`, reverted in `b4c6963`)
+- The canary v5 with `ERROR_RATE=0.3` was **aborted automatically** after `✖2` failed measurements, exactly like v3. v2 stayed stable with 5/5 pods.
+- On the dashboard:
+  - v5 error ratio jumped to about 30%
+  - the **5m burn rate spiked while the 1h stayed low**, so **no page alert**. A 2-minute canary blip is not worth waking someone.
+  - the error budget dipped
+- **Why the budget dip looked large:** the SLO had only about 20 minutes of history, and 2 bad minutes out of 20 is a big share. Over a real 30-day window the same blip is about 0.005% of the time. **SLOs need a long enough window to be meaningful.**
+
+### 3.5 How canary analysis and SLOs fit together
+- **Canary analysis** = a fast, local check on *one release* ("is v5 worse than 5% errors right now?").
+- **SLO / error budget** = a slow, global check on *the service over 30 days* ("are we keeping our promise to users?").
+- **Error budget policy** (the next step in real teams): if the budget is nearly gone, freeze risky releases and spend time on reliability. Canary releases **protect the budget**: v5 cost a few hundred failed requests instead of thousands.
+
 ### Why `--watch` "flickers" and "never ends"
 `kubectl argo rollouts get rollout … --watch` redraws on every status update and **never exits by itself**. Read the bottom frame, and press **Ctrl+C** when done.
 
@@ -144,10 +209,13 @@ Key design decisions:
 
 ## Interview pitch (30 seconds)
 
-> "SafeDeploy is SLO-guarded progressive delivery. Argo Rollouts, installed through Argo CD, releases each new version as a canary to 20% of pods. An AnalysisTemplate queries Prometheus for that revision's error rate only, using the pod-template-hash label, so nothing is hard-coded. When I shipped a version with 30% errors, analysis failed twice and the rollout aborted itself in about 2 minutes. 80% of traffic never saw the bug, and no human was involved. Then I reverted in Git so the repo stayed the source of truth."
+> "SafeDeploy is SLO-guarded progressive delivery. The service has a 99.5% availability SLO defined as code with Sloth, which generates multi-window burn-rate alerts and a Grafana error-budget dashboard, all deployed through GitOps. Argo Rollouts, installed through Argo CD, releases each new version as a canary to 20% of pods. An AnalysisTemplate queries Prometheus for that revision's error rate only, using the pod-template-hash label, so nothing is hard-coded. When I shipped a version with 30% errors, analysis failed twice and the rollout aborted itself in about 2 minutes. 80% of traffic never saw the bug, and no human was involved. Then I reverted in Git so the repo stayed the source of truth."
 
 **Likely follow-up questions:**
 - *Why not just use readiness probes?* Probes check if a pod is *alive*, not if it's *correct*. v3 passed `/healthz` but failed 30% of real requests.
 - *Why `initialDelay`?* With no data yet, the analysis would error or pass on nothing.
 - *How would you do exact traffic percentages?* With a traffic router (NGINX Ingress, Istio or Gateway API). Without one, the weight is approximated by replica counts (1 of 5 = 20%).
+- *Why 99.5% and not 99.99%?* Each extra 9 costs a lot more engineering. The SLO should match what users actually need, and a demo service doesn't need four nines.
+- *Why multi-window burn-rate alerts instead of "error rate > 5%"?* A plain threshold either pages on every blip (noisy) or misses slow leaks. Burn rate ties alerts to the budget, and two windows confirm the problem is both real and still happening.
+- *What do you do when the budget runs out?* Apply an error-budget policy: freeze feature releases and prioritise reliability work until the budget recovers.
 - *Downside of the safety checks?* Slower releases. You tune `interval`, `count` and `failureLimit` to trade speed against confidence.

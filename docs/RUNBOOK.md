@@ -26,6 +26,22 @@ Useful Prometheus query (requests per second, by version and status code):
 sum by (version, code) (rate(http_requests_total{namespace="safedeploy"}[1m]))
 ```
 
+**Grafana (SLO dashboard):**
+```bash
+kubectl port-forward -n monitoring svc/monitoring-grafana 3000:80 >/dev/null 2>&1 &   # http://localhost:3000
+echo "user: admin  password: $(cat ~/.grafana-password)"
+```
+Dashboards → **"SafeDeploy - SLO & Canary"**.
+
+**SLO health check in the terminal:**
+```bash
+for q in 'slo:sli_error:ratio_rate5m{sloth_service="safedeploy"}' 'slo:period_error_budget_remaining:ratio{sloth_service="safedeploy"}' 'slo:current_burn_rate:ratio{sloth_service="safedeploy"}'; do
+  echo "== $q"; curl -s -G localhost:9090/api/v1/query --data-urlencode "query=$q" | python3 -c 'import sys,json;r=json.load(sys.stdin)["data"]["result"];print(r[0]["value"][1] if r else "no data yet")'
+done
+```
+
+**Change the SLO:** edit `slo/safedeploy-slo.yaml`, run `bash slo/generate.sh`, then commit and push. Never edit `deploy/slo-rules.yaml` by hand; it's generated.
+
 ## Demo A: a healthy release (should reach 100%)
 ```bash
 cd ~/safedeploy
