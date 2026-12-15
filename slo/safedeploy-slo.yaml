@@ -1,0 +1,36 @@
+# SafeDeploy SLO definition (input for Sloth).
+# Sloth turns this ~30-line file into ~40 Prometheus recording rules + multi-window burn-rate alerts.
+# Regenerate the rules after any change:  bash slo/generate.sh
+apiVersion: sloth.slok.dev/v1
+kind: PrometheusServiceLevel
+metadata:
+  name: safedeploy
+  namespace: safedeploy
+  labels:
+    release: monitoring          # Prometheus only loads rules carrying this label
+spec:
+  service: "safedeploy"
+  labels:
+    team: "sre"
+  slos:
+    - name: "requests-availability"
+      objective: 99.5            # 99.5% of requests must succeed over 30 days
+      description: "99.5% of HTTP requests to SafeDeploy return a non-5xx response."
+      sli:
+        events:
+          # bad events (5xx). "or vector(0)" = report 0 instead of nothing when there are no errors
+          errorQuery: (sum(rate(http_requests_total{namespace="safedeploy",code=~"5.."}[{{.window}}])) or vector(0))
+          # all events
+          totalQuery: sum(rate(http_requests_total{namespace="safedeploy"}[{{.window}}]))
+      alerting:
+        name: SafeDeployErrorBudgetBurn
+        labels:
+          category: "availability"
+        annotations:
+          summary: "SafeDeploy is burning its 30-day error budget too fast"
+        pageAlert:               # fast burn (e.g. 14.4x over 1h AND 5m) -> wake someone up
+          labels:
+            severity: critical
+        ticketAlert:             # slow burn (e.g. 1x over 3d AND 6h) -> fix during work hours
+          labels:
+            severity: warning
