@@ -24,6 +24,8 @@ spec:
   selector:
     matchLabels:
       app: safedeploy
+  podTargetLabels:
+    - rollouts-pod-template-hash
   endpoints:
     - port: http
       path: /metrics
