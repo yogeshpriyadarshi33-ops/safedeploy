@@ -1,0 +1,81 @@
+# SafeDeploy CI: build -> smoke test -> Trivy scan -> push to GHCR -> update Git.
+# CI never touches the cluster. It only commits the new image tag;
+# Argo CD sees the commit and Argo Rollouts releases it as a canary.
+name: safedeploy-ci
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - ".github/workflows/safedeploy-ci.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: write      # commit the new image tag
+  packages: write      # push the image to GHCR
+
+concurrency:           # one release at a time
+  group: safedeploy-ci
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/safedeploy
+
+jobs:
+  build-scan-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Set image tag (short commit SHA)
+        run: echo "TAG=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      - name: Build image
+        run: docker build -t "$IMAGE:$TAG" app/
+
+      - name: Smoke test (the app must answer and expose metrics)
+        run: |
+          docker run -d --name smoke -p 18080:8080 -e APP_VERSION="$TAG" "$IMAGE:$TAG"
+          curl -fsS --retry 10 --retry-delay 1 --retry-all-errors localhost:18080/healthz
+          curl -fsS localhost:18080/ | grep "$TAG"
+          curl -fsS localhost:18080/metrics | grep 'http_requests_total{'
+          docker rm -f smoke
+
+      - name: Scan image with Trivy (fail on fixable CRITICAL)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ env.TAG }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+
+      - name: Push image to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$TAG"
+
+      - name: Check the cluster will be able to pull it (package must be public)
+        run: |
+          docker logout ghcr.io
+          if ! docker manifest inspect "$IMAGE:$TAG" > /dev/null; then
+            echo "::error::The GHCR package 'safedeploy' is still private. Make it public, then re-run this job."
+            exit 1
+          fi
+
+      - name: Release it - update the image in Git (GitOps)
+        run: |
+          sed -i "s|image: .*safedeploy:.*|image: $IMAGE:$TAG|" deploy/rollout.yaml
+          sed -i "/name: APP_VERSION/{n;s|value: \".*\"|value: \"$TAG\"|}" deploy/rollout.yaml
+          git diff -- deploy/rollout.yaml
+          if git diff --quiet; then echo "Already released, nothing to do"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "release: $TAG [skip ci]"
+          git pull --rebase origin main
+          git push
