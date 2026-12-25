@@ -34,7 +34,12 @@ jobs:
         run: echo "TAG=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
 
       - name: Build image
-        run: docker build -t "$IMAGE:$TAG" app/
+        # Plain single image (no attestation index) + label linking the package to this repo:
+        # GHCR can answer "denied" to the first push of a new package without these.
+        run: |
+          docker build --provenance=false --sbom=false \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            -t "$IMAGE:$TAG" app/
 
       - name: Smoke test (the app must answer and expose metrics)
         run: |
@@ -58,7 +63,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$IMAGE:$TAG"
+          for attempt in 1 2 3; do
+            if docker push "$IMAGE:$TAG"; then exit 0; fi
+            echo "Push attempt $attempt failed, retrying in 20s..."
+            sleep 20
+          done
+          echo "::error::Could not push $IMAGE:$TAG after 3 attempts"
+          exit 1
 
       - name: Check the cluster will be able to pull it (package must be public)
         run: |
