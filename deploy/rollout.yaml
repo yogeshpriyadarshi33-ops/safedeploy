@@ -16,13 +16,13 @@ spec:
     spec:
       containers:
         - name: app
-          image: safedeploy:v1
+          image: ghcr.io/yogeshpriyadarshi33-ops/safedeploy:57c9b70
           ports:
             - name: http
               containerPort: 8080
           env:
             - name: APP_VERSION
-              value: "v2"
+              value: "57c9b70"
             - name: ERROR_RATE
               value: "0"
           readinessProbe:
