@@ -63,7 +63,7 @@ git commit -am "release: v5 (contains a bug)" && git push
 kubectl annotate application safedeploy -n argocd argocd.argoproj.io/refresh=hard --overwrite
 kubectl argo rollouts get rollout safedeploy -n safedeploy --watch     # Ctrl+C when ✖ Degraded
 ```
-Expected after about 2 min: `✖ Degraded`, `RolloutAborted … failed (2) > failureLimit (1)`, canary ScaledDown, stable still 5/5.
+Expected after about 90 seconds: `✖ Degraded`, `RolloutAborted … failed (2) > failureLimit (1)`, canary ScaledDown, stable still 5/5.
 
 Evidence:
 ```bash
@@ -76,6 +76,22 @@ Close the incident (Git must match reality):
 git revert --no-edit HEAD && git push
 kubectl annotate application safedeploy -n argocd argocd.argoproj.io/refresh=hard --overwrite
 sleep 30 && kubectl argo rollouts get rollout safedeploy -n safedeploy   # ✔ Healthy
+```
+
+## Release through CI (the normal way)
+Change something in `app/`, then:
+```bash
+git add app && git commit -m "feat: my change" && git push
+gh run watch $(gh run list --workflow safedeploy-ci.yaml -L 1 --json databaseId -q '.[0].databaseId')
+git pull                                                               # get CI's release commit
+kubectl argo rollouts get rollout safedeploy -n safedeploy --watch     # Ctrl+C when Healthy
+```
+If a run fails: `gh run view <run-id> --log-failed | tail -25`
+
+## Load test and DORA report
+```bash
+PEAK=500 bash loadtest/run.sh     # about 2 minutes; default peak is 50 requests/s
+python3 dora/dora.py              # prints the metrics and rewrites docs/DORA.md
 ```
 
 ## Manual controls (emergencies)

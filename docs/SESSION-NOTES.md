@@ -3,7 +3,7 @@
 **Repo:** https://github.com/yogeshpriyadarshi33-ops/safedeploy
 **One line:** SLO-guarded progressive delivery on Kubernetes. New versions go out as **canary releases**, **Prometheus** judges them, and **Argo Rollouts** promotes or **rolls back automatically**.
 
-**Why it matters:** most outages start right after a deployment. A normal Deployment gives the bug to 100% of users. SafeDeploy limits the blast radius to about 20% for about 2 minutes, and needs no human.
+**Why it matters:** most outages start right after a deployment. A normal Deployment gives the bug to 100% of users. SafeDeploy limits the blast radius to about 20% for about 90 seconds, and needs no human.
 
 ---
 
@@ -14,8 +14,8 @@
 | 1 (12 Dec 2026) | Repo; Argo Rollouts installed through Argo CD | ✅ |
 | 2 (15 Dec 2026) | Demo app with metrics; first canary; Prometheus analysis; **automatic rollback demo** | ✅ |
 | 3 (15 Dec 2026) | SLOs with Sloth, burn-rate alerts, Grafana dashboard; error-budget demo | ✅ |
-| 4 | k6 load testing, CI pipeline (build → scan → GHCR), DORA metrics | ⏭️ next |
-| 5 | README with architecture diagram, demo video, resume bullet | |
+| 4 (25 Dec 2026) | CI pipeline (build → test → scan → GHCR → GitOps), k6 load test, DORA metrics | ✅ |
+| 5 | README with architecture diagram, demo video, resume bullet | ⏭️ next |
 
 ## Architecture (after Session 2)
 
@@ -43,6 +43,9 @@ safedeploy/
 │   ├── app.py              Flask app: /, /healthz, /metrics; ERROR_RATE and EXTRA_LATENCY_MS switches
 │   ├── Dockerfile          python:3.13-slim, non-root user 10001, gunicorn 1 worker × 4 threads
 │   └── requirements.txt
+├── .github/workflows/safedeploy-ci.yaml   CI: build → test → scan → push → release
+├── loadtest/               load.js (k6 test), run.sh, RESULTS.md
+├── dora/dora.py            calculates DORA metrics → docs/DORA.md
 ├── slo/                    ← SLO "source code" (NOT applied to the cluster directly)
 │   ├── safedeploy-slo.yaml Sloth spec: 99.5% availability over 30 days
 │   └── generate.sh         runs Sloth v0.16.0 in Docker → deploy/slo-rules.yaml
@@ -124,7 +127,7 @@ Key design decisions:
   - after the 60s delay, the first measurement was about 0.3, the first failure
   - 30s later, the second failure: **`failed (2) > failureLimit (1)`**
 - Result: **`✖ Degraded`**, `RolloutAborted: Rollout aborted update to revision 3: Step-based analysis phase error/failed: Metric "error-rate" assessed Failed`. The v3 ReplicaSet was `ScaledDown`, and v2 stayed `stable` with **5/5 pods**.
-- **Total time from release to rollback was about 2 minutes** (60s delay + 2 × 30s). Only about 20% of requests ever saw v3.
+- **Total time from release to rollback was about 90 seconds** (first check at 60s, second at 90s; measured by `dora/dora.py`). Only about 20% of requests ever saw v3.
 - **Finishing the incident the GitOps way:** `git revert --no-edit HEAD && git push`, so Git matches the healthy state again and the history shows release → revert as an audit trail.
 
 ## Session 3: SLOs and error budgets
@@ -187,6 +190,43 @@ It uses a `${datasource}` variable instead of a hard-coded datasource ID, so it'
 - **SLO / error budget** = a slow, global check on *the service over 30 days* ("are we keeping our promise to users?").
 - **Error budget policy** (the next step in real teams): if the budget is nearly gone, freeze risky releases and spend time on reliability. Canary releases **protect the budget**: v5 cost a few hundred failed requests instead of thousands.
 
+## Session 4: CI pipeline, load test, DORA metrics
+
+### 4.1 CI pipeline (`.github/workflows/safedeploy-ci.yaml`)
+Runs when `app/**` changes:
+1. Build the image, tagged with the short commit SHA
+2. Smoke test: start the container, call `/healthz`, `/` and `/metrics`
+3. Trivy scan: stop on any fixable CRITICAL vulnerability
+4. Push to `ghcr.io/yogeshpriyadarshi33-ops/safedeploy:<sha>` (up to 3 attempts)
+5. Check the image can be pulled anonymously, as the cluster will
+6. Commit the new tag to `deploy/rollout.yaml` (`release: <sha> [skip ci]`)
+
+**CI never touches the cluster.** It only changes Git; Argo CD and Argo Rollouts do the release. So CI holds no cluster credentials, and a bad build stops before it is released.
+
+First pipeline release: **`57c9b70`**. AnalysisRun `Successful ✔4`, the first release Prometheus approved with no human.
+
+**Problem hit:** the first push failed with `error from registry: denied` after every layer had uploaded. Reading the failed log (`gh run view <id> --log-failed`) and searching showed a known GHCR quirk with brand-new packages. Fix: build a plain image (`--provenance=false --sbom=false`), add the `org.opencontainers.image.source` label, and retry the push. All three went in together, so which one fixed it is not proven.
+
+### 4.2 Load test (`loadtest/`)
+- k6 runs inside the cluster. The pass rule matches the SLO: under 0.5% errors, plus p95 under 250 ms.
+- **Passed at 1,500 requests/s (300x normal traffic) with 0% errors and p95 1.81 ms.**
+- At 2,000/s the run failed only because k6 could not start 188 planned requests. The app still answered everything it received, so the load generator was the bottleneck, not the app.
+- Cross-checked: Prometheus independently saw a peak of 2,002 requests/s.
+- Change the load: `PEAK=1500 bash loadtest/run.sh`
+
+### 4.3 DORA metrics (`dora/dora.py` → `docs/DORA.md`)
+| Metric | Value |
+|---|---|
+| Deployment frequency | 4 releases on 2 working days |
+| Lead time for changes | 5.0 min (commit → canary passed) |
+| Change failure rate | 2 of 4 (50%): v3 and v5 were broken **on purpose** |
+| Failed deployment recovery time | **1.5 min**, automatic |
+
+### 4.4 Interview answers from this session
+- *How does code reach production?* "A push builds, tests and scans the image, then CI commits the new tag. Argo CD syncs it and Argo Rollouts runs a canary that Prometheus approves or rejects. About 5 minutes, with no manual step."
+- *How much traffic can it take?* "It passed at 1,500 requests/s with zero errors. At 2,000 my load generator was the bottleneck, so I'd move k6 to a separate machine to find the app's real limit."
+- *Why is your change failure rate 50%?* "I injected those failures to test the rollback. The number I care about is recovery: 90 seconds with nobody involved."
+
 ### Why `--watch` "flickers" and "never ends"
 `kubectl argo rollouts get rollout … --watch` redraws on every status update and **never exits by itself**. Read the bottom frame, and press **Ctrl+C** when done.
 
@@ -209,7 +249,7 @@ It uses a `${datasource}` variable instead of a hard-coded datasource ID, so it'
 
 ## Interview pitch (30 seconds)
 
-> "SafeDeploy is SLO-guarded progressive delivery. The service has a 99.5% availability SLO defined as code with Sloth, which generates multi-window burn-rate alerts and a Grafana error-budget dashboard, all deployed through GitOps. Argo Rollouts, installed through Argo CD, releases each new version as a canary to 20% of pods. An AnalysisTemplate queries Prometheus for that revision's error rate only, using the pod-template-hash label, so nothing is hard-coded. When I shipped a version with 30% errors, analysis failed twice and the rollout aborted itself in about 2 minutes. 80% of traffic never saw the bug, and no human was involved. Then I reverted in Git so the repo stayed the source of truth."
+> "SafeDeploy is SLO-guarded progressive delivery. The service has a 99.5% availability SLO defined as code with Sloth, which generates multi-window burn-rate alerts and a Grafana error-budget dashboard, all deployed through GitOps. Argo Rollouts, installed through Argo CD, releases each new version as a canary to 20% of pods. An AnalysisTemplate queries Prometheus for that revision's error rate only, using the pod-template-hash label, so nothing is hard-coded. When I shipped a version with 30% errors, analysis failed twice and the rollout aborted itself in 90 seconds. 80% of traffic never saw the bug, and no human was involved. Then I reverted in Git so the repo stayed the source of truth."
 
 **Likely follow-up questions:**
 - *Why not just use readiness probes?* Probes check if a pod is *alive*, not if it's *correct*. v3 passed `/healthz` but failed 30% of real requests.
