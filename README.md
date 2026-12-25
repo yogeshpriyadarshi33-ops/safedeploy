@@ -18,7 +18,7 @@ Many outages begin with a deployment. A standard Kubernetes Deployment only chec
 ## How it works
 
 ```mermaid
-flowchart LR
+flowchart TB
     Dev[git push] --> CI[GitHub Actions<br/>build, test, Trivy scan]
     CI -->|push image| GHCR[(GHCR)]
     CI -->|commit new tag| Git[(Git: deploy/)]
